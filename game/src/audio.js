@@ -1,88 +1,37 @@
-// All sound is synthesised with WebAudio — no audio files. A soft ambient
-// pad under chimes for gems, keys, doors, alarms and the portal arpeggio.
-let audioContext = null;
-let masterGain = null;
-let muted = false;
-let ambientStarted = false;
+"use strict";
+/* Tiny WebAudio jingles — no audio files, no network. */
+window.PP = window.PP || {};
 
-export function ensureAudio() {
-  if (audioContext) {
-    if (audioContext.state === "suspended") audioContext.resume();
-    return;
-  }
-  const ContextClass = window.AudioContext || window.webkitAudioContext;
-  if (!ContextClass) return;
-  audioContext = new ContextClass();
-  masterGain = audioContext.createGain();
-  masterGain.gain.value = muted ? 0 : 0.5;
-  masterGain.connect(audioContext.destination);
-  startAmbientPad();
-}
-
-export function toggleMute() {
-  muted = !muted;
-  if (masterGain) masterGain.gain.value = muted ? 0 : 0.5;
-  return muted;
-}
-
-export function isMuted() { return muted; }
-
-function tone(frequency, duration, type = "sine", volume = 0.2, delay = 0, slideTo = null) {
-  if (!audioContext || muted) return;
-  const start = audioContext.currentTime + delay;
-  const oscillator = audioContext.createOscillator();
-  const gain = audioContext.createGain();
-  oscillator.type = type;
-  oscillator.frequency.setValueAtTime(frequency, start);
-  if (slideTo) oscillator.frequency.exponentialRampToValueAtTime(slideTo, start + duration);
-  gain.gain.setValueAtTime(0, start);
-  gain.gain.linearRampToValueAtTime(volume, start + 0.015);
-  gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
-  oscillator.connect(gain).connect(masterGain);
-  oscillator.start(start);
-  oscillator.stop(start + duration + 0.05);
-}
-
-function startAmbientPad() {
-  if (ambientStarted || !audioContext) return;
-  ambientStarted = true;
-  const padGain = audioContext.createGain();
-  padGain.gain.value = 0.035;
-  const filter = audioContext.createBiquadFilter();
-  filter.type = "lowpass";
-  filter.frequency.value = 520;
-  for (const frequency of [110, 164.8, 220, 277.2]) {
-    const oscillator = audioContext.createOscillator();
-    oscillator.type = "triangle";
-    oscillator.frequency.value = frequency;
-    oscillator.connect(filter);
-    oscillator.start();
-  }
-  const lfo = audioContext.createOscillator();
-  lfo.frequency.value = 0.07;
-  const lfoGain = audioContext.createGain();
-  lfoGain.gain.value = 160;
-  lfo.connect(lfoGain).connect(filter.frequency);
-  lfo.start();
-  filter.connect(padGain).connect(masterGain);
-}
-
-export const playFootstep = () => tone(90 + Math.random() * 40, 0.07, "triangle", 0.05);
-export const playGemChime = (combo = 0) => {
-  tone(880 * Math.pow(1.059, Math.min(combo, 8)), 0.32, "sine", 0.16);
-  tone(1320 * Math.pow(1.059, Math.min(combo, 8)), 0.24, "sine", 0.07, 0.05);
+PP.Audio = {
+  ctx: null, muted: false,
+  ensure() {
+    if (!this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) this.ctx = new AC();
+    }
+    if (this.ctx && this.ctx.state === "suspended") this.ctx.resume();
+  },
+  tone(freq, dur, type, vol, delay) {
+    if (this.muted) return;
+    this.ensure();
+    if (!this.ctx) return;
+    const t0 = this.ctx.currentTime + (delay || 0);
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type || "sine";
+    osc.frequency.setValueAtTime(freq, t0);
+    gain.gain.setValueAtTime(vol || 0.12, t0);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    osc.connect(gain).connect(this.ctx.destination);
+    osc.start(t0); osc.stop(t0 + dur + 0.02);
+  },
+  pickup() { this.tone(880, 0.12, "triangle", 0.14); this.tone(1318, 0.16, "triangle", 0.12, 0.07); },
+  key()    { this.tone(1046, 0.1, "square", 0.06); this.tone(1568, 0.18, "square", 0.06, 0.08); },
+  gate()   { this.tone(392, 0.15, "triangle", 0.12); this.tone(587, 0.2, "triangle", 0.12, 0.1); },
+  coffee() { this.tone(659, 0.09, "sawtooth", 0.05); this.tone(988, 0.09, "sawtooth", 0.05, 0.07); this.tone(1318, 0.14, "sawtooth", 0.05, 0.14); },
+  bark()   { this.tone(220, 0.09, "square", 0.1); this.tone(185, 0.12, "square", 0.1, 0.1); },
+  splash() { this.tone(330, 0.14, "sine", 0.1); this.tone(247, 0.18, "sine", 0.09, 0.06); },
+  bump()   { this.tone(160, 0.07, "triangle", 0.07); },
+  win()    { [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.22, "triangle", 0.13, i * 0.11)); },
+  stamp()  { this.tone(196, 0.12, "square", 0.09); this.tone(784, 0.2, "triangle", 0.11, 0.09); },
 };
-export const playKeyPickup = () => { tone(1174, 0.18, "triangle", 0.16); tone(1568, 0.3, "triangle", 0.14, 0.09); };
-export const playDoorUnlock = () => { tone(196, 0.35, "square", 0.05); tone(392, 0.4, "triangle", 0.14, 0.12); tone(587, 0.35, "sine", 0.12, 0.22); };
-export const playDoorLocked = () => tone(140, 0.16, "square", 0.07, 0, 110);
-export const playSentryAlarm = () => { tone(740, 0.28, "sawtooth", 0.1, 0, 370); tone(740, 0.28, "sawtooth", 0.08, 0.16, 349); };
-export const playTeleport = () => tone(320, 0.45, "sine", 0.16, 0, 1280);
-export const playPlatePress = () => { tone(98, 0.3, "triangle", 0.2); tone(523, 0.4, "sine", 0.1, 0.14); };
-export const playChalkDrop = () => tone(620, 0.08, "triangle", 0.06, 0, 440);
-export const playCompassPing = () => { tone(1568, 0.5, "sine", 0.12); tone(2093, 0.6, "sine", 0.06, 0.08); };
-export const playDashWhoosh = () => tone(240, 0.18, "triangle", 0.06, 0, 520);
-export const playPortalWin = () => {
-  [523, 659, 784, 1046, 1318].forEach((note, i) => tone(note, 0.55, "triangle", 0.16, i * 0.11));
-  tone(261, 1.1, "sine", 0.12, 0.1);
-};
-export const playButtonClick = () => tone(740, 0.09, "triangle", 0.1);

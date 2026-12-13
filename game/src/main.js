@@ -1,293 +1,385 @@
-// Lantern Depths — main loop and screen state machine.
-// Title → six depths (timed, step-counted, fog-of-war parchment map) →
-// depth-complete stars → campaign victory. ?shot=cover|title|action|finish
-// stages deterministic scenes for screenshots.
-import { createInput } from "./input.js";
-import {
-  createWorld, updateWorld, dropChalkMark, fireCompassPing,
-  setClickDestination, revealAroundPlayer, snapCameraToPlayer,
-  TILE_SIZE, VIEW_WIDTH,
-} from "./world.js";
-import { drawMazeWorld } from "./render-maze.js";
-import { drawSidePanel, drawMessageBanner } from "./render-hud.js";
-import {
-  drawTitleScreen, drawDepthCompleteScreen, drawVictoryScreen, drawPauseScreen,
-} from "./screens.js";
-import { DEPTHS } from "./levels.js";
-import { findTilePath } from "./pathfinding.js";
-import * as sound from "./audio.js";
+"use strict";
+/* Postal Panic — game state, movement, dogs, pickups and screens.
+   Ride the postie bike, collect every parcel, deliver to the POST office. */
+window.PP = window.PP || {};
 
-const canvas = document.getElementById("game-canvas");
+const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
-const input = createInput(canvas);
+const params = new URLSearchParams(location.search);
+const SHOT = params.get("shot");
 
-const game = {
-  screen: "title",           // title | playing | paused | complete | victory
-  world: null,
-  campaign: freshCampaign(),
-  buttons: [],
-  time: 0,
-  completeDelay: 0,
-  frozenShot: false,
+const state = {
+  screen: "title", level: 0, grid: [], w: 0, h: 0, explored: [],
+  player: { x: 1, y: 1, px: 1, py: 1, facing: 1 },
+  exit: { x: 1, y: 1 }, parcels: [], keys: [], gates: [],
+  puddles: [], coffees: [], dogs: [], particles: [], floaters: [],
+  keysHeld: 0, time: 0, steps: 0, score: 0, boost: 0, slow: 0,
+  dogCooldown: 0, lastStars: 0, moveTimer: 0, heldDir: null,
 };
 
-function freshCampaign() {
-  return {
-    completedDepths: new Set(), totalStars: 0, totalTime: 0,
-    totalSteps: 0, totalGems: 0, bestTime: null, nextDepth: 0,
-  };
+function gateAt(x, y) { return state.gates.find(g => g.x === x && g.y === y && !g.open); }
+function isBlocked(x, y) {
+  if (x < 0 || y < 0 || x >= state.w || y >= state.h) return true;
+  return state.grid[y][x] === 1 || !!gateAt(x, y);
 }
 
-function startDepth(depthIndex) {
-  game.world = createWorld(depthIndex);
-  game.screen = "playing";
-  game.completeDelay = 0;
-}
-
-function recordDepthCompletion(stats) {
-  const campaign = game.campaign;
-  if (!campaign.completedDepths.has(stats.depthIndex)) {
-    campaign.completedDepths.add(stats.depthIndex);
-    campaign.totalStars += stats.stars;
-    campaign.totalTime += stats.time;
-    campaign.totalSteps += stats.steps;
-    campaign.totalGems += stats.gems;
+function pickSpread(cells, count, minGap, taken) {
+  const out = [];
+  const sorted = cells.slice().sort((a, b) => b.d - a.d);
+  for (const c of sorted) {
+    if (out.length >= count) break;
+    if (taken.some(t => t.x === c.x && t.y === c.y)) continue;
+    if (out.some(o => Math.abs(o.x - c.x) + Math.abs(o.y - c.y) < minGap)) continue;
+    out.push(c);
   }
-  if (campaign.bestTime === null || stats.time < campaign.bestTime) {
-    campaign.bestTime = stats.time;
+  for (const c of sorted) {
+    if (out.length >= count) break;
+    if (!out.includes(c) && !taken.some(t => t.x === c.x && t.y === c.y)) out.push(c);
   }
-  campaign.nextDepth = Math.min(DEPTHS.length - 1, stats.depthIndex + 1);
+  return out;
 }
 
-function handleButton(buttonId) {
-  sound.ensureAudio();
-  sound.playButtonClick();
-  if (buttonId === "start") startDepth(game.campaign.nextDepth);
-  else if (buttonId === "next") {
-    if (game.world.depthIndex >= DEPTHS.length - 1) game.screen = "victory";
-    else startDepth(game.world.depthIndex + 1);
-  } else if (buttonId === "again") {
-    game.campaign = freshCampaign();
-    startDepth(0);
-  } else if (buttonId === "resume") game.screen = "playing";
-  else if (buttonId === "restart") startDepth(game.world ? game.world.depthIndex : 0);
-  else if (buttonId === "title") game.screen = "title";
-}
+function loadLevel(index) {
+  const lvl = PP.LEVELS[index];
+  state.level = index;
+  state.w = lvl.w; state.h = lvl.h;
+  state.grid = PP.generateMaze(lvl.w, lvl.h, lvl.seed, lvl.loops);
+  state.explored = state.grid.map(row => row.map(() => false));
+  state.player = { x: 1, y: 1, px: 1, py: 1, facing: 1 };
+  state.keysHeld = 0; state.time = 0; state.steps = 0;
+  state.boost = 0; state.slow = 0; state.dogCooldown = 0;
+  state.particles = []; state.floaters = []; state.heldDir = null;
 
-function handlePressedActions() {
-  for (const action of input.drainPressed()) {
-    if (action === "mute") {
-      sound.ensureAudio();
-      const nowMuted = sound.toggleMute();
-      if (game.world) {
-        game.world.message = nowMuted ? "Sound muted. (M to restore)" : "Sound on.";
-        game.world.messageTimer = 1.8;
+  const dist = PP.bfsDistances(state.grid, 1, 1, null);
+  const streets = [];
+  let far = { x: 1, y: 1, d: 0 };
+  for (let y = 1; y < lvl.h - 1; y++)
+    for (let x = 1; x < lvl.w - 1; x++)
+      if (state.grid[y][x] === 0 && dist[y][x] > 0) {
+        streets.push({ x, y, d: dist[y][x] });
+        if (dist[y][x] > far.d) far = { x, y, d: dist[y][x] };
       }
-      continue;
-    }
-    if (game.screen === "title" && action === "confirm") { handleButton("start"); continue; }
-    if (game.screen === "complete" && action === "confirm") { handleButton("next"); continue; }
-    if (game.screen === "victory" && action === "confirm") { handleButton("again"); continue; }
-    if (action === "pause") {
-      if (game.screen === "playing") game.screen = "paused";
-      else if (game.screen === "paused") game.screen = "playing";
-      continue;
-    }
-    if (game.screen !== "playing" || !game.world) continue;
-    sound.ensureAudio();
-    if (action === "chalk") dropChalkMark(game.world);
-    else if (action === "ping") fireCompassPing(game.world);
-    else if (action === "restart") startDepth(game.world.depthIndex);
+  state.exit = { x: far.x, y: far.y };
+  const reserved = [{ x: 1, y: 1 }, state.exit];
+  const dead = PP.deadEnds(state.grid)
+    .map(([x, y]) => ({ x, y, d: dist[y][x] }))
+    .filter(c => c.d > 4);
+
+  /* Parcels love dead ends: wrong turns pay off, but cost time. */
+  const parcelCells = pickSpread(dead.length >= lvl.parcels ? dead : streets, lvl.parcels, 5, reserved);
+  state.parcels = parcelCells.map(c => ({ x: c.x, y: c.y, taken: false }));
+  reserved.push(...state.parcels);
+
+  /* Gates sit on busy streets; their keys wait in other dead ends. */
+  const gateCells = pickSpread(streets.filter(c => c.d > 6 && c.d < far.d - 3), lvl.gates, 7, reserved);
+  state.gates = gateCells.map(c => ({ x: c.x, y: c.y, open: false }));
+  reserved.push(...state.gates);
+  const keyCells = pickSpread(dead.length ? dead : streets, lvl.gates, 5, reserved);
+  state.keys = keyCells.map(c => ({ x: c.x, y: c.y, taken: false }));
+  reserved.push(...state.keys);
+
+  const puddleCells = pickSpread(streets.filter(c => c.d > 3), lvl.puddles, 4, reserved);
+  state.puddles = puddleCells.map(c => ({ x: c.x, y: c.y }));
+  const coffeeCells = pickSpread(streets.filter(c => c.d > 5), lvl.coffee, 8, reserved);
+  state.coffees = coffeeCells.map(c => ({ x: c.x, y: c.y, taken: false }));
+
+  ensureSolvable();
+  const dogCells = pickSpread(streets.filter(c => c.d > far.d * 0.45), lvl.dogs, 8, reserved);
+  state.dogs = dogCells.map(c => ({
+    x: c.x, y: c.y, px: c.x, py: c.y, facing: -1, timer: 0.6 + PP.hash2(c.x, c.y),
+  }));
+  markExplored();
+}
+
+/* A fence must never soft-lock the round: simulate key collection and
+   fence opening; if parcels or the exit stay unreachable, drop fences
+   (from the last placed) until the whole round is provably solvable. */
+function roundSolvable() {
+  const opened = new Set();
+  const collected = new Set();
+  for (let round = 0; round < 12; round++) {
+    const dist = PP.bfsDistances(state.grid, 1, 1,
+      (x, y) => state.gates.some(g => g.x === x && g.y === y && !opened.has(g)));
+    let held = 0;
+    state.keys.forEach((k, i) => { if (dist[k.y][k.x] >= 0) collected.add(i); });
+    held = collected.size - opened.size;
+    const parcelsOk = state.parcels.every(p => dist[p.y][p.x] >= 0);
+    const exitOk = dist[state.exit.y][state.exit.x] >= 0;
+    if (parcelsOk && exitOk) return true;
+    const nextGate = state.gates.find(g => !opened.has(g) &&
+      [[1,0],[-1,0],[0,1],[0,-1]].some(([dx, dy]) =>
+        dist[g.y + dy] && dist[g.y + dy][g.x + dx] >= 0));
+    if (held <= 0 || !nextGate) return false;
+    opened.add(nextGate);
+  }
+  return false;
+}
+function ensureSolvable() {
+  while (state.gates.length && !roundSolvable()) {
+    state.gates.pop();
+    if (state.keys.length > state.gates.length) state.keys.pop();
   }
 }
 
-function handleMouseClick() {
-  if (!input.mouse.clicked) return;
-  input.mouse.clicked = false;
-  sound.ensureAudio();
-  const { clickX, clickY } = input.mouse;
-  for (const button of game.buttons) {
-    if (clickX >= button.x && clickX <= button.x + button.w &&
-        clickY >= button.y && clickY <= button.y + button.h) {
-      handleButton(button.id);
-      return;
+function markExplored() {
+  const { x, y } = state.player;
+  for (let dy = -2; dy <= 2; dy++)
+    for (let dx = -2; dx <= 2; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && ny >= 0 && nx < state.w && ny < state.h &&
+          Math.abs(dx) + Math.abs(dy) <= 3)
+        state.explored[ny][nx] = true;
     }
-  }
-  if (game.screen === "playing" && game.world && clickX < VIEW_WIDTH) {
-    const tileX = Math.floor(clickX / TILE_SIZE + game.world.camera.x);
-    const tileY = Math.floor(clickY / TILE_SIZE + game.world.camera.y);
-    setClickDestination(game.world, tileX, tileY);
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < (n || 14); i++) {
+    const a = Math.random() * Math.PI * 2, v = 0.6 + Math.random() * 1.6;
+    state.particles.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.7,
+      life: 0.7 + Math.random() * 0.5, size: 2.5 + Math.random() * 3.5, color,
+    });
   }
 }
+function floater(x, y, str, color) {
+  state.floaters.push({ x, y, str, color: color || "#33415c", life: 1.4 });
+}
+
+function tryMove(dx, dy) {
+  const p = state.player;
+  const nx = p.x + dx, ny = p.y + dy;
+  if (dx) p.facing = dx;
+  const gate = gateAt(nx, ny);
+  if (gate) {
+    if (state.keysHeld > 0) {
+      state.keysHeld--; gate.open = true;
+      PP.Audio.gate(); burst(nx, ny, "#ff8c42", 18);
+      floater(nx, ny, "🔓 Fence open!", "#e86a00");
+    } else {
+      PP.Audio.bump(); floater(nx, ny, "🔒 Need a key!", "#c1272d");
+      return false;
+    }
+  }
+  if (isBlocked(nx, ny)) { PP.Audio.bump(); return false; }
+  p.x = nx; p.y = ny; state.steps++;
+  markExplored();
+  onEnterCell(nx, ny);
+  return true;
+}
+
+function onEnterCell(x, y) {
+  for (const parcel of state.parcels)
+    if (!parcel.taken && parcel.x === x && parcel.y === y) {
+      parcel.taken = true; state.score += 100;
+      PP.Audio.pickup(); burst(x, y, "#ffb03a", 18);
+      const left = state.parcels.filter(p => !p.taken).length;
+      floater(x, y, left ? "📦 +100 · " + left + " to go" : "📦 Last one! To POST! ✉️", "#b96a00");
+    }
+  for (const key of state.keys)
+    if (!key.taken && key.x === x && key.y === y) {
+      key.taken = true; state.keysHeld++;
+      PP.Audio.key(); burst(x, y, "#ffd23f", 14);
+      floater(x, y, "🔑 Brass key!", "#b96a00");
+    }
+  for (const coffee of state.coffees)
+    if (!coffee.taken && coffee.x === x && coffee.y === y) {
+      coffee.taken = true; state.boost = 4;
+      PP.Audio.coffee(); burst(x, y, "#ff8c42", 16);
+      floater(x, y, "☕ ZOOM!", "#e86a00");
+    }
+  if (state.puddles.some(p => p.x === x && p.y === y) && state.slow <= 0) {
+    state.slow = 1.6; PP.Audio.splash();
+    floater(x, y, "💧 Splash! Slowed", "#2470c2");
+  }
+  if (x === state.exit.x && y === state.exit.y) {
+    if (state.parcels.every(p => p.taken)) finishLevel();
+    else floater(x, y, "📦 Parcels first!", "#c1272d");
+  }
+}
+
+function finishLevel() {
+  const lvl = PP.LEVELS[state.level];
+  const timeBonus = Math.max(0, Math.round((lvl.par * 1.6 - state.time) * 4));
+  state.score += 250 + timeBonus;
+  state.lastStars = state.time <= lvl.par ? 3 : state.time <= lvl.par * 1.5 ? 2 : 1;
+  state.screen = "finish";
+  PP.Audio.win(); setTimeout(() => PP.Audio.stamp(), 420);
+  burst(state.exit.x, state.exit.y, "#ffd23f", 34);
+  burst(state.exit.x, state.exit.y, "#2ec4b6", 26);
+  burst(state.exit.x, state.exit.y, "#ff6b5e", 26);
+}
+
+function updateDogs(dt) {
+  for (const dog of state.dogs) {
+    dog.timer -= dt;
+    if (dog.timer <= 0) {
+      dog.timer = 0.52;
+      const step = PP.nextStepToward(state.grid, dog.x, dog.y,
+                                     state.player.x, state.player.y,
+                                     (x, y) => !!gateAt(x, y));
+      if (step) {
+        if (step[0] !== dog.x) dog.facing = step[0] > dog.x ? 1 : -1;
+        dog.x = step[0]; dog.y = step[1];
+      }
+    }
+    dog.px += (dog.x - dog.px) * Math.min(1, dt * 9);
+    dog.py += (dog.y - dog.py) * Math.min(1, dt * 9);
+    if (dog.x === state.player.x && dog.y === state.player.y && state.dogCooldown <= 0) {
+      state.dogCooldown = 2.5;
+      state.time += 5; state.score = Math.max(0, state.score - 40);
+      PP.Audio.bark(); burst(dog.x, dog.y, "#c98a4b", 16);
+      floater(dog.x, dog.y, "🐕 Woof! +5s", "#c1272d");
+      /* The dog trots back to its yard corner. */
+      const dist = PP.bfsDistances(state.grid, 1, 1, null);
+      let home = { x: dog.x, y: dog.y, d: -1 };
+      for (let y = 1; y < state.h - 1; y++)
+        for (let x = 1; x < state.w - 1; x++)
+          if (state.grid[y][x] === 0 && dist[y][x] > home.d &&
+              Math.abs(x - state.player.x) + Math.abs(y - state.player.y) > 6)
+            home = { x, y, d: dist[y][x] };
+      dog.x = home.x; dog.y = home.y; dog.px = home.x; dog.py = home.y;
+    }
+  }
+}
+
+const DIRS = {
+  ArrowUp: [0, -1], KeyW: [0, -1], ArrowDown: [0, 1], KeyS: [0, 1],
+  ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0],
+};
+addEventListener("keydown", e => {
+  if (DIRS[e.code]) {
+    e.preventDefault();
+    PP.Audio.ensure();
+    if (state.screen === "play" && !e.repeat) {
+      state.heldDir = DIRS[e.code];
+      state.moveTimer = 0;
+      tryMove(DIRS[e.code][0], DIRS[e.code][1]);
+    }
+  } else if (e.code === "Enter" || e.code === "Space") {
+    e.preventDefault(); advance();
+  } else if (e.code === "KeyR" && state.screen === "play") {
+    loadLevel(state.level);
+  } else if (e.code === "KeyM") {
+    PP.Audio.muted = !PP.Audio.muted;
+  }
+});
+addEventListener("keyup", e => {
+  if (DIRS[e.code] && state.heldDir === DIRS[e.code]) state.heldDir = null;
+});
+
+function advance() {
+  PP.Audio.ensure();
+  if (state.screen === "title") { loadLevel(0); state.screen = "play"; }
+  else if (state.screen === "finish") {
+    const next = state.level + 1 >= PP.LEVELS.length ? 0 : state.level + 1;
+    if (next === 0) state.score = 0;
+    loadLevel(next); state.screen = "play";
+  }
+}
+canvas.addEventListener("pointerdown", advance);
+let touchStart = null;
+canvas.addEventListener("touchstart", e => {
+  touchStart = [e.touches[0].clientX, e.touches[0].clientY];
+}, { passive: true });
+canvas.addEventListener("touchend", e => {
+  if (!touchStart || state.screen !== "play") return;
+  const dx = e.changedTouches[0].clientX - touchStart[0];
+  const dy = e.changedTouches[0].clientY - touchStart[1];
+  if (Math.max(Math.abs(dx), Math.abs(dy)) > 24)
+    tryMove(Math.abs(dx) > Math.abs(dy) ? Math.sign(dx) : 0,
+            Math.abs(dy) >= Math.abs(dx) ? Math.sign(dy) : 0);
+  touchStart = null;
+}, { passive: true });
 
 function update(dt) {
-  game.time += dt;
-  if (game.frozenShot) {
-    if (game.world) game.world.time += dt;
-    return;
+  const p = state.player;
+  p.px += (p.x - p.px) * Math.min(1, dt * 13);
+  p.py += (p.y - p.py) * Math.min(1, dt * 13);
+  for (const part of state.particles) {
+    part.x += part.vx * dt; part.y += part.vy * dt;
+    part.vy += 2.4 * dt; part.life -= dt;
   }
-  handlePressedActions();
-  handleMouseClick();
-  if (game.screen === "playing" && game.world) {
-    updateWorld(game.world, input.movementVector(), dt);
-    if (game.world.finished) {
-      game.completeDelay += dt;
-      if (game.completeDelay > 1.15) {
-        recordDepthCompletion(game.world.finishStats);
-        game.screen = "complete";
-      }
+  state.particles = state.particles.filter(part => part.life > 0);
+  for (const f of state.floaters) f.life -= dt;
+  state.floaters = state.floaters.filter(f => f.life > 0);
+  if (state.screen !== "play") return;
+  state.time += dt;
+  state.boost = Math.max(0, state.boost - dt);
+  state.slow = Math.max(0, state.slow - dt);
+  state.dogCooldown = Math.max(0, state.dogCooldown - dt);
+  if (state.heldDir) {
+    state.moveTimer -= dt;
+    const interval = state.boost > 0 ? 0.085 : state.slow > 0 ? 0.30 : 0.16;
+    if (state.moveTimer <= 0) {
+      state.moveTimer = interval;
+      tryMove(state.heldDir[0], state.heldDir[1]);
     }
-  } else if (game.world && game.screen === "complete") {
-    game.world.time += dt; // keep portal/particles shimmering behind the panel
   }
+  updateDogs(dt);
 }
 
-function render() {
-  game.buttons = [];
-  if (game.screen === "title") {
-    game.buttons = drawTitleScreen(ctx, input.mouse, game.time, game.campaign);
-    return;
-  }
-  if (game.screen === "victory") {
-    game.buttons = drawVictoryScreen(ctx, input.mouse, game.time, game.campaign);
-    return;
-  }
-  if (!game.world) {
-    game.buttons = drawTitleScreen(ctx, input.mouse, game.time, game.campaign);
-    return;
-  }
-  drawMazeWorld(ctx, game.world);
-  drawSidePanel(ctx, game.world, game.campaign);
-  drawMessageBanner(ctx, game.world);
-  if (game.screen === "paused") {
-    game.buttons = drawPauseScreen(ctx, input.mouse, game.time);
-  } else if (game.screen === "complete") {
-    game.buttons = drawDepthCompleteScreen(
-      ctx, input.mouse, game.time, game.world.finishStats,
-      game.world.depthIndex >= DEPTHS.length - 1,
-    );
-  }
-}
-
-let lastTimestamp = performance.now();
-function frame(timestamp) {
-  const dt = Math.min(0.05, (timestamp - lastTimestamp) / 1000);
-  lastTimestamp = timestamp;
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const t = now / 1000;
   update(dt);
-  render();
+  PP.Render.drawBackground(ctx, t);
+  if (state.screen === "title") {
+    PP.Render.drawHud(ctx, state, t);
+    PP.Render.drawSidePanel(ctx, state, t);
+    PP.Render.drawTitle(ctx, state, t);
+  } else if (state.screen === "finish") {
+    PP.Render.drawHud(ctx, state, t);
+    PP.Render.drawSidePanel(ctx, state, t);
+    PP.Render.drawFinish(ctx, state, t);
+  } else {
+    PP.Render.drawHud(ctx, state, t);
+    PP.Render.drawMaze(ctx, state, t);
+    PP.Render.drawSidePanel(ctx, state, t);
+  }
   requestAnimationFrame(frame);
 }
 
-// --- Deterministic screenshot staging (?shot=...) -------------------------
-// Scenes are real renders of the real game, posed mid-run: explored map,
-// collected gems, a sentry nearby, the compass arrow up.
-function stageShotScene(shotName) {
-  if (shotName === "title") {
-    game.campaign.completedDepths = new Set([0, 1]);
-    game.campaign.totalStars = 5;
-    game.screen = "title";
-    game.time = 4.2;
-    return;
+/* Deterministic staged scenes for screenshots: ?shot=cover|action|map|finish */
+function stageShot(kind) {
+  loadLevel(kind === "cover" ? 3 : kind === "finish" ? 4 : 5);
+  state.screen = "play";
+  /* Walk a real BFS route partway so explored streets + steps look honest. */
+  const dist = PP.bfsDistances(state.grid, 1, 1, null);
+  let target = state.parcels[0];
+  let path = [];
+  let cx = target.x, cy = target.y;
+  while (!(cx === 1 && cy === 1)) {
+    path.push([cx, cy]);
+    const step = PP.nextStepToward(state.grid, cx, cy, 1, 1, null);
+    if (!step) break;
+    cx = step[0]; cy = step[1];
   }
-  if (shotName === "finish") {
-    startDepth(5);
-    const world = game.world;
-    world.elapsed = 154;
-    world.steps = 438;
-    world.gemsCollected = 13;
-    world.gems.forEach((gem, index) => { gem.taken = index < 13; });
-    world.chalkDropped = 9;
-    world.sentryHits = 1;
-    const solution = findTilePath(world.maze, world.maze.start, world.maze.exit, () => false);
-    for (let i = 0; i < solution.length; i += 2) {
-      world.player.x = solution[i].x + 0.5;
-      world.player.y = solution[i].y + 0.5;
-      revealAroundPlayer(world);
-      if (i % 16 === 0 && i > 0) {
-        world.chalkMarks.push({ x: solution[i].x, y: solution[i].y });
-        world.chalkSet.add(solution[i].y * 4096 + solution[i].x);
-      }
-    }
-    world.exitSeen = true;
-    world.messageTimer = 0;
-    world.player.x = world.maze.exit.x + 0.5;
-    world.player.y = world.maze.exit.y + 0.5;
-    revealAroundPlayer(world);
-    snapCameraToPlayer(world);
-    world.finished = true;
-    world.finishStats = {
-      depthIndex: 5, time: 154, steps: 438, gems: 13,
-      gemsTotal: world.gems.length, chalk: 9, sentryHits: 1, stars: 3,
-    };
-    game.campaign.totalStars = 16;
-    game.campaign.bestTime = 154;
-    game.screen = "complete";
-    return;
+  path.reverse();
+  const walk = kind === "finish" ? path.length : Math.max(4, Math.floor(path.length * 0.72));
+  for (let i = 0; i < walk && i < path.length; i++) {
+    state.player.x = path[i][0]; state.player.y = path[i][1];
+    state.steps++; markExplored();
   }
-  const depthIndex = shotName === "action" ? 4 : 3;
-  startDepth(depthIndex);
-  const world = game.world;
-  const solution = findTilePath(world.maze, world.maze.start, world.maze.exit, () => false);
-  // Walk the solution in the data: explored map + chalk trail fill in.
-  const walkFraction = shotName === "action" ? 0.78 : 0.94;
-  const walkUntil = Math.floor(solution.length * walkFraction);
-  for (let i = 0; i < walkUntil; i += 2) {
-    world.player.x = solution[i].x + 0.5;
-    world.player.y = solution[i].y + 0.5;
-    revealAroundPlayer(world);
-    if (i % 14 === 0 && i > 0) {
-      world.chalkMarks.push({ x: solution[i].x, y: solution[i].y });
-      world.chalkSet.add(solution[i].y * 4096 + solution[i].x);
-    }
+  state.player.px = state.player.x; state.player.py = state.player.y;
+  state.player.facing = 1;
+  state.time = kind === "finish" ? 96 : 47;
+  state.score = 420;
+  if (kind !== "cover") {
+    state.parcels[0].taken = true;
+    if (state.parcels[1]) state.parcels[1].taken = true;
+    state.keysHeld = 1;
   }
-  const poseTile = solution[walkUntil];
-  world.player.x = poseTile.x + 0.5;
-  world.player.y = poseTile.y + 0.5;
-  world.player.facing = 1;
-  revealAroundPlayer(world);
-  // Pose a sentry a few tiles away so the threat reads in frame.
-  if (world.sentries.length > 0) {
-    const sentryTile = solution[Math.max(0, walkUntil - 5)];
-    world.sentries[0].x = sentryTile.x + 0.5;
-    world.sentries[0].y = sentryTile.y + 0.5;
-    world.sentries[0].alert = 1;
-    world.sentries[0].chasing = true;
+  if (kind === "finish") {
+    state.parcels.forEach(p => { p.taken = true; });
+    state.player.x = state.exit.x; state.player.y = state.exit.y;
+    state.player.px = state.exit.x; state.player.py = state.exit.y;
+    state.lastStars = 3; state.score = 1250; state.screen = "finish";
   }
-  world.gemsCollected = shotName === "action" ? 8 : 7;
-  world.gems.forEach((gem, index) => { gem.taken = index < world.gemsCollected; });
-  world.keysHeld = 1;
-  world.elapsed = shotName === "action" ? 97 : 83;
-  world.steps = shotName === "action" ? 286 : 214;
-  world.chalkDropped = world.chalkMarks.length;
-  world.stamina = 0.72;
-  world.pingReveal = 3;
-  world.pingCooldown = 5;
-  world.exitSeen = true;
-  world.message = shotName === "action"
-    ? "The compass needle swings toward the golden portal!"
-    : "A sentry hunts — dash, cartographer!";
-  world.messageTimer = 9;
-  game.campaign.totalStars = shotName === "action" ? 11 : 5;
-  game.campaign.bestTime = 71;
-  // Pose one untaken gem (and, on the action depth, a rune) in frame.
-  const nearFloor = solution[Math.max(0, walkUntil - 3)];
-  const spareGem = world.gems.find((gem) => !gem.taken);
-  if (spareGem && nearFloor) { spareGem.x = nearFloor.x; spareGem.y = nearFloor.y; }
-  if (shotName === "action" && world.runes.length > 0) {
-    const runeTile = solution[Math.min(solution.length - 2, walkUntil + 3)];
-    world.runes[0].x = runeTile.x; world.runes[0].y = runeTile.y;
-  }
-  snapCameraToPlayer(world);
-  game.screen = "playing";
+  if (kind === "title") state.screen = "title";
 }
 
-const shotName = new URLSearchParams(window.location.search).get("shot");
-if (shotName) { stageShotScene(shotName); game.frozenShot = true; }
-
-// Headless test hook: lets scripted checks drive the real game logic.
-window.__lanternDepths = {
-  game, startDepth, createWorld, updateWorld, DEPTHS,
-  dropChalkMark, fireCompassPing, setClickDestination,
-};
-
+if (SHOT) stageShot(SHOT);
+else { loadLevel(3); state.screen = "title"; }
 requestAnimationFrame(frame);
